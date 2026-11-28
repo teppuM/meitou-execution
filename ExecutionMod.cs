@@ -13,7 +13,7 @@ namespace Execution;
 /// The mod's entry: registers the execution system, the Executing job, the weapon swings and the interface (the right-click menu row, the limb
 /// menu and the AI tab's Execute Neutrals option), all through the game's mod hooks; the mod patches nothing.
 /// </summary>
-public sealed class ExecutionMod : IMod
+public sealed partial class ExecutionMod : IMod
 {
     /// <summary>
     /// The execution swing each weapon kind plays (the game's COMBAT_TECHNIQUE records): heavy weapons, hackers, blunt weapons, polearms and
@@ -31,10 +31,13 @@ public sealed class ExecutionMod : IMod
     /// </summary>
     internal static ModContext? Context { get; private set; }
 
+    internal static ExecutionSettings Settings { get; } = new();
+
     /// <summary>
-    /// The execution swing of each weapon kind (<see cref="WeaponCategory"/> as a number), read from the game data.
+    /// The execution swings of each weapon kind (<see cref="WeaponCategory"/> as a number), preferred first then playable attack fallbacks, read
+    /// from the game data.
     /// </summary>
-    internal static Dictionary<int, CombatTechnique> Swings { get; } = [];
+    internal static Dictionary<int, CombatTechnique[]> Swings { get; } = [];
 
     /// <summary>
     /// Registers the execution system (after every standard system, so its slow step sees the tick's combat), the Executing job (named in the
@@ -43,6 +46,7 @@ public sealed class ExecutionMod : IMod
     public void Initialize(ModContext context)
     {
         Context = context;
+        context.AddSettings(Settings).Changed += _ => SyncGroup();
         context.AddSystem("executions", SystemFactory(context), SystemAnchor.End);
         context.AddJobType(ExecutionSystem.Row, ExecutionSystem.JobName);
         LoadSwings(context);
@@ -71,19 +75,33 @@ public sealed class ExecutionMod : IMod
     static Func<SystemBuildContext, ITickSystem> LegacyFactory() => ExecutionSystemLegacy.Create;
 
     /// <summary>
-    /// Reads each weapon kind's swing technique from the game data; a missing one is logged, and that kind keeps the plain chop.
+    /// Reads each weapon kind's preferred swing technique and attack fallbacks from the game data; if a character's rig cannot play the preferred
+    /// clip (for instance under a combat animation or race mod), <see cref="ExecutionSystem"/> falls through to a playable attack for that weapon
+    /// kind or keeps the plain chop.
     /// </summary>
     static void LoadSwings(ModContext context)
     {
-        var records = context.Data
+        var all = context.Data
             .OfType(FcsRecordType.CombatTechnique)
-            .GroupBy(r => r.Name)
-            .ToDictionary(g => g.Key, g => g.First());
+            .OrderBy(r => r.StringId, StringComparer.Ordinal)
+            .Select(CombatTechnique.From)
+            .ToArray();
         foreach (var (kind, name) in SwingByKind)
         {
-            if (records.TryGetValue(name, out var record)) Swings[(int)kind] = CombatTechnique.From(record);
-            else
-                context.LogError($"no combat technique '{name}': {kind} executions use the plain chop");
+            var want = WeaponCategories.TechniqueKind((int)kind);
+            var list = new List<CombatTechnique>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var t in all.Where(t => t.Name == name).OrderBy(t => t.Disabled))
+                if (seen.Add(t.StringId)) list.Add(t);
+            if (list.Count == 0)
+                context.LogError($"no combat technique '{name}': {kind} executions use a fallback swing or the plain chop");
+            foreach (var t in all)
+            {
+                if (t.Disabled || t.IsBlock || t.IsDodge || t.IsStumbleDodge || t.IsProne || t.Animal > 8 || t.Blows <= 0) continue;
+                if ((t.Kinds & want) == 0 || !seen.Add(t.StringId)) continue;
+                list.Add(t);
+            }
+            if (list.Count > 0) Swings[(int)kind] = [.. list];
         }
     }
 
@@ -93,4 +111,30 @@ public sealed class ExecutionMod : IMod
     /// </summary>
     static CombatMove? Swing(World world, CharacterId id, long tick) =>
         ExecutionSystem.Current?.SwingOf(id, tick) is { } swing ? new CombatMove(swing.Technique, swing.Progress) : null;
+}
+
+partial class ExecutionMod
+{
+    /// <summary>
+    /// Queues the Group executions setting for the simulation when its copy differs (interface thread). Called when the setting changes and
+    /// whenever the player opens the Violence menu or the squad AI tab, so a loaded save takes this machine's setting before it matters.
+    /// </summary>
+    internal static void SyncGroup()
+    {
+        if (Context is not { } context || ExecutionSystem.Current is not { } system) return;
+        bool on = Settings.GroupExecutions;
+        if (system.Group != on) context.Enqueue(new SetGroupExecutions(on) { Tick = context.Tick });
+    }
+}
+
+sealed class ExecutionSettings
+{
+    volatile bool _groupExecutions;
+
+    [Setting("Group executions", Hint = "An Execute order sends all eligible selected squadmates. The Executing job helps with an execution only when it has no unclaimed target in range.")]
+    public bool GroupExecutions
+    {
+        get => _groupExecutions;
+        set => _groupExecutions = value;
+    }
 }

@@ -55,6 +55,7 @@ static class UiRows
     /// </summary>
     static void Choose(UiMenuContext menu, IReadOnlyList<CharacterId> selection, CharacterSnapshot target, System.Numerics.Vector2 at)
     {
+        ExecutionMod.SyncGroup();
         if (menu.Shift) menu.Enqueue(new ExecuteOrder(selection, target.Id) { Tick = menu.Tick, AsJob = true });
         else MaimMenu.Show(selection, target, at);
     }
@@ -65,6 +66,7 @@ static class UiRows
     /// </summary>
     static IEnumerable<UiSquadAiOption> Options(UiSquadAiContext tab)
     {
+        ExecutionMod.SyncGroup();
         bool on = ExecutionSystem.Current?.Strangers == true;
         return [new UiSquadAiOption(NeutralsCaption, NeutralsTip, on, () => Toggle(tab))];
     }

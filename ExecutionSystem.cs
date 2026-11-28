@@ -17,8 +17,7 @@ using Meitou.Simulation.Production;
 namespace Execution;
 
 /// <summary>
-/// An order to execute a downed character: the nearest of <paramref name="Attackers"/> that can goes. With <see cref="AsJob"/> (Shift), each of
-/// them gets the Executing job instead.
+/// An order to execute a downed character. With <see cref="AsJob"/> (Shift), each of <paramref name="Attackers"/> gets the Executing job.
 /// </summary>
 public sealed record ExecuteOrder(IReadOnlyList<CharacterId> Attackers, CharacterId Target) : OrderCommand
 {
@@ -26,6 +25,11 @@ public sealed record ExecuteOrder(IReadOnlyList<CharacterId> Attackers, Characte
     /// Give the Executing job instead of a one-off order.
     /// </summary>
     public bool AsJob { get; init; }
+
+    /// <summary>
+    /// Send every eligible attacker on an execution order, selected in the mod settings when the order was given.
+    /// </summary>
+    public bool Together { get; init; }
 
     /// <summary>
     /// A maim order: the limbs to cut off instead of killing (bit k for limb slot k: 0 left arm, 1 right arm, 2 left leg, 3 right leg); 0 executes.
@@ -37,6 +41,11 @@ public sealed record ExecuteOrder(IReadOnlyList<CharacterId> Attackers, Characte
 /// The AI tab's Execute Neutrals option set on or off. An order command, so a paused game applies it at once.
 /// </summary>
 public sealed record SetExecuteStrangers(bool On) : OrderCommand;
+
+/// <summary>
+/// Copies the Group executions setting into the simulation, which reads only this copy (the setting itself is kept per machine).
+/// </summary>
+public sealed record SetGroupExecutions(bool On) : OrderCommand;
 
 /// <summary>
 /// Executions: a player character walks to an unconscious (or playing dead) character and chops at it until it dies. Each blow is the game's
@@ -149,6 +158,11 @@ public abstract class ExecutionSystem : ITickSystem, IOrderOwner, ITaskOwner, IT
     volatile bool _strangers;
 
     /// <summary>
+    /// Group executions as the simulation sees it: set only by <see cref="SetGroupExecutions"/> and saved with the game.
+    /// </summary>
+    volatile bool _group;
+
+    /// <summary>
     /// Set while the walk hands over to the swing, so the walk's end does not drop the job.
     /// </summary>
     bool _switching;
@@ -165,6 +179,8 @@ public abstract class ExecutionSystem : ITickSystem, IOrderOwner, ITaskOwner, IT
         public int Blows;
         public int Walks;
         public Vector2 Goal;
+        public Vector2 ApproachDirection;
+        public bool WideApproach;
         public float SwingSeconds;
         public float StrikeAt;
 
@@ -205,6 +221,11 @@ public abstract class ExecutionSystem : ITickSystem, IOrderOwner, ITaskOwner, IT
     public bool Strangers => _strangers;
 
     /// <summary>
+    /// The simulation's copy of the Group executions setting, for the interface to compare against the setting.
+    /// </summary>
+    public bool Group => _group;
+
+    /// <summary>
     /// Keeps <paramref name="made"/> as <see cref="Current"/> and returns it (each subclass's factory ends here).
     /// </summary>
     public static ITickSystem Remember(ExecutionSystem made)
@@ -216,12 +237,20 @@ public abstract class ExecutionSystem : ITickSystem, IOrderOwner, ITaskOwner, IT
     /// <summary>
     /// Saves the Execute Neutrals option with the game (one byte: 1 on, 0 off).
     /// </summary>
-    public void Write(Stream stream) => stream.WriteByte(_strangers ? (byte)1 : (byte)0);
+    public void Write(Stream stream)
+    {
+        stream.WriteByte(_strangers ? (byte)1 : (byte)0);
+        stream.WriteByte(_group ? (byte)1 : (byte)0);
+    }
 
     /// <summary>
     /// Reads the Execute Neutrals option back (a game saved without it keeps the default, off).
     /// </summary>
-    public void Read(Stream stream) => _strangers = stream.ReadByte() == 1;
+    public void Read(Stream stream)
+    {
+        _strangers = stream.ReadByte() == 1;
+        _group = stream.ReadByte() == 1;
+    }
 
     /// <summary>
     /// Registers the row's act-out with this system.
@@ -297,6 +326,7 @@ public abstract class ExecutionSystem : ITickSystem, IOrderOwner, ITaskOwner, IT
         foreach (var command in commands)
         {
             if (command is SetExecuteStrangers set) _strangers = set.On;
+            if (command is SetGroupExecutions group) _group = group.On;
             if (command is not ExecuteOrder order) continue;
             if (order.AsJob) AddJobs(world, order);
             else
@@ -321,7 +351,7 @@ public abstract class ExecutionSystem : ITickSystem, IOrderOwner, ITaskOwner, IT
     }
 
     /// <summary>
-    /// Gives the order to the nearest of its attackers that can run it.
+    /// Gives an execution to the whole selection if requested, or gives the order to the nearest eligible attacker.
     /// </summary>
     void Begin(World world, ExecuteOrder order)
     {
@@ -329,6 +359,16 @@ public abstract class ExecutionSystem : ITickSystem, IOrderOwner, ITaskOwner, IT
         if (!table.TryResolveNext(order.Target, out int v) || !Executable(table.Cold(v))) return;
 
         var entry = new OrderEntry(Row, this) { Target = order.Target, Detail = order.Limbs == 0 ? null : order.Limbs };
+        if (order.Together && order.Limbs == 0)
+        {
+            foreach (var id in order.Attackers.Distinct())
+            {
+                if (!table.TryResolveNext(id, out int a) || !PlayerOrders.CanRun(world, a, entry).CanRun) continue;
+                PlayerOrders.Give(world, a, new OrderEntry(Row, this) { Target = order.Target }, order.Queued);
+            }
+            return;
+        }
+
         var at = table.Next[v].Position;
         int best = -1;
         float bestDistance = float.MaxValue;
@@ -408,26 +448,41 @@ public abstract class ExecutionSystem : ITickSystem, IOrderOwner, ITaskOwner, IT
     void IJobSource.Stop(World world, int slot, int k) => Finish(world, slot);
 
     /// <summary>
-    /// The nearest body within <see cref="JobRange"/> that can be executed, that the job may take, that no other execution has claimed and that
-    /// the character has not given up on lately; -1 when none.
+    /// Whether a maim order is under way on <paramref name="victim"/> (a maim is never joined). A plain loop: no closure on the search's path.
+    /// </summary>
+    bool Maimed(CharacterId victim)
+    {
+        foreach (var j in _jobs)
+            if (j.Victim == victim && j.Limbs != 0) return true;
+        return false;
+    }
+
+    /// <summary>
+    /// The nearest eligible unclaimed body within range. With group executions on, the job can help with the nearest existing execution
+    /// when no eligible unclaimed body is available.
     /// </summary>
     int FindBody(World world, int slot)
     {
         var table = world.Characters;
         var self = table.IdOf(slot);
         var at = table.Next[slot].Position;
-        int best = -1;
+        bool canHelp = _group;
+        int best = -1, help = -1;
         float bestDistance = JobRange * JobRange;
+        float helpDistance = bestDistance;
         for (int v = 0; v < table.HighWater; v++)
         {
             if (v == slot || !table.Next[v].Alive) continue;
             float d = Vector3.DistanceSquared(table.Next[v].Position, at);
             if (d >= bestDistance || table.Cold(v) is not { } vc || !Executable(vc)) continue;
             var id = table.IdOf(v);
-            if (Claimed(self, id) || GaveUp(world, self, id) || !JobMayTake(world, slot, vc)) continue;
-            (best, bestDistance) = (v, d);
+            bool claimed = Claimed(self, id);
+            if (claimed && (!canHelp || d >= helpDistance || Maimed(id))) continue;
+            if (GaveUp(world, self, id) || !JobMayTake(world, slot, vc)) continue;
+            if (claimed) (help, helpDistance) = (v, d);
+            else (best, bestDistance) = (v, d);
         }
-        return best;
+        return best >= 0 ? best : help;
     }
 
     /// <summary>
@@ -548,7 +603,12 @@ public abstract class ExecutionSystem : ITickSystem, IOrderOwner, ITaskOwner, IT
 
         // The swing starts as the walk brakes into its stand-off beside the body (the swing then holds it there), still on the walk so its end
         // does not finish the task; a walk that stopped short but within reach swings from where it stands.
-        if (InReach(n.Position, victim) && (!walking || Vector2.Distance(Flat(n.Position), Flat(victim)) <= StandOff + 3))
+        // A spread-out approach (Group executions) swings once within the same distance but only on its own side of the body (within 60 degrees
+        // of its approach), so a walk stopped short by a crowd or moved by the floor still swings, and one still walking round does not.
+        var offset = Flat(n.Position) - Flat(victim);
+        bool atSwingSpot = offset.Length() <= StandOff + 3
+            && (!job.WideApproach || offset.LengthSquared() < 1e-4f || Vector2.Dot(Vector2.Normalize(offset), job.ApproachDirection) >= 0.5f);
+        if (InReach(n.Position, victim) && (!walking || atSwingSpot))
         {
             // One only playing dead does not lie still for the blade: it gets up as the executioner stands over it, and there is no execution.
             if (table.Cold(v)!.Medical is { PlayingDead: true } faking)
@@ -609,21 +669,38 @@ public abstract class ExecutionSystem : ITickSystem, IOrderOwner, ITaskOwner, IT
     }
 
     /// <summary>
-    /// The swing for the executioner's weapon (<see cref="ExecutionMod.Swings"/> by its technique category) when the animation library has it:
-    /// its length (the clip's over the technique's speed) and the fraction at which its first blow strikes. Otherwise none, with the
-    /// executioners' chop length and <see cref="BlowAt"/>.
+    /// The swing for the executioner's weapon (<see cref="ExecutionMod.Swings"/> by its technique category): the first candidate the animation
+    /// library has and the character's own rig can play, with its length (the clip's over the technique's speed) and the fraction at which its
+    /// first blow strikes. Otherwise none, keeping the executioners' chop (<see cref="Clip"/>) and <see cref="BlowAt"/>.
     /// </summary>
     (CombatTechnique? Technique, float Seconds, float StrikeAt) SwingFor(CharacterCold c)
     {
         float chop = MathF.Max(_captives?.ChopSeconds ?? 1.5f, 0.1f);
-        if (c.Fighter is not { } fighter || !ExecutionMod.Swings.TryGetValue(fighter.TechniqueCategory, out var t) || _animation is null
-            || _animation.Library.IndexOfTechnique(t.StringId) < 0)
+        if (c.Fighter is not { } fighter || _animation is null || !ExecutionMod.Swings.TryGetValue(fighter.TechniqueCategory, out var candidates))
         {
             return (null, chop, BlowAt);
         }
 
-        float seconds = _animation.Lengths.For(c.Race?.StringId).Of(t.AnimName) / MathF.Max(t.AnimSpeedMult, 0.1f);
-        return (t, MathF.Max(seconds, 0.3f), Math.Clamp(t.StrikeProgress(0), 0.1f, 0.95f));
+        foreach (var t in candidates)
+        {
+            int index = _animation.Library.IndexOfTechnique(t.StringId);
+            if (index < 0 || !CanPlay(c, index)) continue;
+
+            float seconds = _animation.Lengths.For(c.Race?.StringId).Of(t.AnimName) / MathF.Max(t.AnimSpeedMult, 0.1f);
+            return (t, MathF.Max(seconds, 0.3f), Math.Clamp(t.StrikeProgress(0), 0.1f, 0.95f));
+        }
+
+        return (null, chop, BlowAt);
+    }
+
+    /// <summary>
+    /// Whether <paramref name="c"/>'s skeleton rig has the clip of animation definition <paramref name="index"/> (the same test
+    /// <see cref="AnimationSystem"/> applies before playing a technique).
+    /// </summary>
+    bool CanPlay(CharacterCold c, int index)
+    {
+        if (_animation?.Rigs is not { } rigs || c.Appearance is not { } look) return true;
+        return rigs.Plays(look, _animation.Library.Definitions[index].Name);
     }
 
     /// <summary>
@@ -770,18 +847,44 @@ public abstract class ExecutionSystem : ITickSystem, IOrderOwner, ITaskOwner, IT
     #region Geometry
 
     /// <summary>
-    /// Sets off for a point beside the body, on its side facing the executioner, on the body's floor.
+    /// Sets off for a point beside the body, on its floor. Executioners approaching the same body spread out around it.
     /// </summary>
-    static void Walk(World world, int a, int v, Job job)
+    void Walk(World world, int a, int v, Job job)
     {
         var table = world.Characters;
         var from = table.Next[a].Position;
         var body = table.Next[v].Position;
         var away = Flat(from) - Flat(body);
         var dir = away.LengthSquared() > 1e-4f ? Vector2.Normalize(away) : Vector2.UnitX;
+        job.ApproachDirection = _group ? OpenApproach(job, dir) : dir;
+        job.WideApproach = job.ApproachDirection != dir;
+        dir = job.ApproachDirection;
         var goal = new Vector3(body.X + dir.X * StandOff, body.Y, body.Z + dir.Y * StandOff);
         MovementSystem.GoToFloor(world, a, goal, table.Cold(a)!.RunSpeed);
         job.Goal = Flat(body);
+    }
+
+    /// <summary>
+    /// Prefer the executioner's own side. If someone is already approaching from there, try the neighboring sides first.
+    /// </summary>
+    Vector2 OpenApproach(Job job, Vector2 preferred)
+    {
+        var best = preferred;
+        float bestCrowding = float.PositiveInfinity;
+        foreach (int offset in (ReadOnlySpan<int>)[0, 1, -1, 2, -2, 3])
+        {
+            var direction = offset == 0 ? preferred : Vector2.Transform(preferred, Matrix3x2.CreateRotation(offset * (MathF.PI / 3)));
+            float crowding = -1;
+            foreach (var other in _jobs)
+            {
+                if (other == job || other.Victim != job.Victim) continue;
+                crowding = MathF.Max(crowding, Vector2.Dot(direction, other.ApproachDirection));
+            }
+            if (crowding <= 0.51f) return direction;
+            if (crowding >= bestCrowding) continue;
+            (best, bestCrowding) = (direction, crowding);
+        }
+        return best;
     }
 
     /// <summary>

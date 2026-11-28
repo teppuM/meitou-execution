@@ -116,7 +116,7 @@ sealed class MaimMenu : IUiExtension
     }
 
     /// <summary>
-    /// A row picked: the menu closes and the row's order goes to the selection (the nearest who can carry it out goes).
+    /// A row picked: the menu closes and the order goes to the selection.
     /// </summary>
     static void Pick(string argument)
     {
@@ -125,6 +125,12 @@ sealed class MaimMenu : IUiExtension
         if (open is null || !int.TryParse(argument, out int i) || i < 0 || i >= Rows.Length) return;
         if (ExecutionMod.Context is not { } context) return;
 
-        context.Enqueue(new ExecuteOrder(open.Selection, open.Target) { Tick = context.Tick, Limbs = Rows[i].Limbs });
+        int limbs = Rows[i].Limbs;
+        context.Enqueue(new ExecuteOrder(open.Selection, open.Target)
+        {
+            Tick = context.Tick,
+            Limbs = limbs,
+            Together = limbs == 0 && ExecutionMod.Settings.GroupExecutions,
+        });
     }
 }
