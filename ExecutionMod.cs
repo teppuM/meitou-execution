@@ -40,6 +40,11 @@ public sealed partial class ExecutionMod : IMod
     internal static Dictionary<int, CombatTechnique[]> Swings { get; } = [];
 
     /// <summary>
+    /// Every loaded swing technique by its record string identifier, for multiplayer replicas decoding active swings.
+    /// </summary>
+    internal static Dictionary<string, CombatTechnique> TechniquesById { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>
     /// Registers the execution system (after every standard system, so its slow step sees the tick's combat), the Executing job (named in the
     /// jobs panel and saved by the game), the swing the animation plays while chopping, and the interface.
     /// </summary>
@@ -52,6 +57,7 @@ public sealed partial class ExecutionMod : IMod
         LoadSwings(context);
         context.AddCombatMove(Swing);
         context.AddUi(new MaimMenu());
+        ExecutionNetwork.Register(context);
     }
 
     /// <summary>
@@ -101,7 +107,11 @@ public sealed partial class ExecutionMod : IMod
                 if ((t.Kinds & want) == 0 || !seen.Add(t.StringId)) continue;
                 list.Add(t);
             }
-            if (list.Count > 0) Swings[(int)kind] = [.. list];
+            if (list.Count > 0)
+            {
+                Swings[(int)kind] = [.. list];
+                foreach (var t in list) TechniquesById[t.StringId] = t;
+            }
         }
     }
 
@@ -110,7 +120,9 @@ public sealed partial class ExecutionMod : IMod
     /// from the swings the system's serial step set (<see cref="ExecutionSystem.SwingOf"/>).
     /// </summary>
     static CombatMove? Swing(World world, CharacterId id, long tick) =>
-        ExecutionSystem.Current?.SwingOf(id, tick) is { } swing ? new CombatMove(swing.Technique, swing.Progress) : null;
+        (ExecutionSystem.Current?.SwingOf(id, tick) ?? ExecutionNetwork.LatestView?.SwingOf(id, tick)) is { } swing
+            ? new CombatMove(swing.Technique, swing.Progress)
+            : null;
 }
 
 partial class ExecutionMod
@@ -121,9 +133,10 @@ partial class ExecutionMod
     /// </summary>
     internal static void SyncGroup()
     {
-        if (Context is not { } context || ExecutionSystem.Current is not { } system) return;
+        if (Context is not { } context) return;
         bool on = Settings.GroupExecutions;
-        if (system.Group != on) context.Enqueue(new SetGroupExecutions(on) { Tick = context.Tick });
+        bool? current = ExecutionSystem.Current is { } system ? system.Group : ExecutionNetwork.LatestView?.Group;
+        if (current is null || current.Value != on) context.Enqueue(new SetGroupExecutions(on) { Tick = context.Tick });
     }
 }
 

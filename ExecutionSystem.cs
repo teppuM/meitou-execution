@@ -158,9 +158,20 @@ public abstract class ExecutionSystem : ITickSystem, IOrderOwner, ITaskOwner, IT
     volatile bool _strangers;
 
     /// <summary>
+    /// Per-faction Execute Neutrals overrides for multiplayer Free Clans mode.
+    /// </summary>
+    readonly Dictionary<int, bool> _strangersByFaction = [];
+
+    /// <summary>
     /// Group executions as the simulation sees it: set only by <see cref="SetGroupExecutions"/> and saved with the game.
     /// </summary>
     volatile bool _group;
+
+    /// <summary>
+    /// Cached replicated view for multiplayer snapshots, rebuilt only when settings change or swings are active.
+    /// </summary>
+    ExecutionView? _cachedView;
+    bool _viewDirty = true;
 
     /// <summary>
     /// Set while the walk hands over to the swing, so the walk's end does not drop the job.
@@ -235,12 +246,47 @@ public abstract class ExecutionSystem : ITickSystem, IOrderOwner, ITaskOwner, IT
     }
 
     /// <summary>
-    /// Saves the Execute Neutrals option with the game (one byte: 1 on, 0 off).
+    /// The AI tab's Execute Neutrals option for <paramref name="faction"/> (or the default when negative or unset).
+    /// </summary>
+    public bool StrangersFor(int faction)
+    {
+        if (faction >= 0 && _strangersByFaction.TryGetValue(faction, out bool on)) return on;
+        return _strangers;
+    }
+
+    /// <summary>
+    /// Publishes the replicated state view for multiplayer clients (cached with zero allocation when idle and unchanged).
+    /// </summary>
+    internal ExecutionView PublishView()
+    {
+        if (!_viewDirty && _swings.IsEmpty && _cachedView is not null) return _cachedView;
+        var factions = new (int, bool)[_strangersByFaction.Count];
+        int fi = 0;
+        foreach (var kv in _strangersByFaction) factions[fi++] = (kv.Key, kv.Value);
+        var swings = _swings.IsEmpty
+            ? Array.Empty<(CharacterId, string, long, long)>()
+            : [.. _swings.Select(kv => (kv.Key, kv.Value.Technique.StringId, kv.Value.Start, kv.Value.Ticks))];
+        _cachedView = new ExecutionView(_strangers, _group, factions, swings);
+        _viewDirty = false;
+        return _cachedView;
+    }
+
+    /// <summary>
+    /// Saves the Execute Neutrals option with the game (one byte: 1 on, 0 off), Group executions, and optional per-faction overrides.
     /// </summary>
     public void Write(Stream stream)
     {
         stream.WriteByte(_strangers ? (byte)1 : (byte)0);
         stream.WriteByte(_group ? (byte)1 : (byte)0);
+        if (_strangersByFaction.Count == 0) return;
+        stream.WriteByte(0xFE);
+        using var bw = new BinaryWriter(stream, System.Text.Encoding.UTF8, leaveOpen: true);
+        bw.Write(_strangersByFaction.Count);
+        foreach (var kv in _strangersByFaction)
+        {
+            bw.Write(kv.Key);
+            bw.Write(kv.Value);
+        }
     }
 
     /// <summary>
@@ -250,6 +296,14 @@ public abstract class ExecutionSystem : ITickSystem, IOrderOwner, ITaskOwner, IT
     {
         _strangers = stream.ReadByte() == 1;
         _group = stream.ReadByte() == 1;
+        _strangersByFaction.Clear();
+        if (stream.ReadByte() == 0xFE)
+        {
+            using var br = new BinaryReader(stream, System.Text.Encoding.UTF8, leaveOpen: true);
+            int count = Math.Clamp(br.ReadInt32(), 0, 256);
+            for (int i = 0; i < count; i++) _strangersByFaction[br.ReadInt32()] = br.ReadBoolean();
+        }
+        _viewDirty = true;
     }
 
     /// <summary>
@@ -290,13 +344,13 @@ public abstract class ExecutionSystem : ITickSystem, IOrderOwner, ITaskOwner, IT
     /// </summary>
     bool JobMayTake(World world, int slot, CharacterCold v)
     {
-        int player = world.Player.Faction;
+        int ownFaction = world.Characters.Cold(slot)?.Faction ?? world.Player.Faction;
         var relations = _crimes?.Relations;
-        bool known = relations is not null && player >= 0 && relations.Contains(v.Faction);
-        if (v.IsPlayer || v.Faction == player) return false;
-        if (known && relations!.IsAlly(player, v.Faction)) return false;
-        if (_strangers || FoughtSquad(world, slot, v)) return true;
-        return !CharacterFacts.Animal(v) && known && CharacterFacts.RegardsEnemy(relations, player, v.Faction);
+        bool known = relations is not null && ownFaction >= 0 && relations.Contains(v.Faction);
+        if (v.Faction == ownFaction || (ownFaction == world.Player.Faction && v.IsPlayer)) return false;
+        if (known && relations!.IsAlly(ownFaction, v.Faction)) return false;
+        if (StrangersFor(ownFaction) || FoughtSquad(world, slot, v)) return true;
+        return !CharacterFacts.Animal(v) && known && CharacterFacts.RegardsEnemy(relations, ownFaction, v.Faction);
     }
 
     /// <summary>
@@ -325,24 +379,41 @@ public abstract class ExecutionSystem : ITickSystem, IOrderOwner, ITaskOwner, IT
     {
         foreach (var command in commands)
         {
-            if (command is SetExecuteStrangers set) _strangers = set.On;
-            if (command is SetGroupExecutions group) _group = group.On;
+            if (command is SetExecuteStrangers set)
+            {
+                if (MpBridge.TrySeatOf(world, set) is { } seat)
+                {
+                    if (seat.FactionIndex >= 0) _strangersByFaction[seat.FactionIndex] = set.On;
+                    if (seat.FactionIndex == world.Player.Faction || !MpBridge.Available) _strangers = set.On;
+                    _viewDirty = true;
+                }
+                continue;
+            }
+            if (command is SetGroupExecutions group)
+            {
+                _group = group.On;
+                _viewDirty = true;
+                continue;
+            }
             if (command is not ExecuteOrder order) continue;
-            if (order.AsJob) AddJobs(world, order);
+            if (MpBridge.TrySeatOf(world, order) is not { } orderSeat) continue;
+            if (order.AsJob) AddJobs(world, order, orderSeat);
             else
-                Begin(world, order);
+                Begin(world, order, orderSeat);
         }
     }
 
     /// <summary>
     /// Shift + Execute: each player character named gets the Executing job at the end of its list (once), and its jobs switch turns on.
     /// </summary>
-    static void AddJobs(World world, ExecuteOrder order)
+    static void AddJobs(World world, ExecuteOrder order, MpBridge.SeatInfo seat)
     {
         var table = world.Characters;
         foreach (var id in order.Attackers)
         {
-            if (!table.TryResolveNext(id, out int a) || table.Cold(a) is not { IsPlayer: true } c) continue;
+            if (!table.TryResolveNext(id, out int a) || table.Cold(a) is not { } c) continue;
+            if (!MpBridge.MayControlCharacter(world, seat, id)) continue;
+            if (!MpBridge.Available && !c.IsPlayer) continue;
             if (c.Jobs.Exists(j => j.Type == Row)) continue;
             c.Jobs.Add(PermaJob.Untargeted(Row));
             c.Orders |= CharacterOrders.Jobs;
@@ -353,16 +424,18 @@ public abstract class ExecutionSystem : ITickSystem, IOrderOwner, ITaskOwner, IT
     /// <summary>
     /// Gives an execution to the whole selection if requested, or gives the order to the nearest eligible attacker.
     /// </summary>
-    void Begin(World world, ExecuteOrder order)
+    void Begin(World world, ExecuteOrder order, MpBridge.SeatInfo seat)
     {
         var table = world.Characters;
-        if (!table.TryResolveNext(order.Target, out int v) || !Executable(table.Cold(v))) return;
+        if (!table.TryResolveNext(order.Target, out int v) || table.Cold(v) is not { } vc || !Executable(vc)) return;
+        if (vc.Faction == seat.FactionIndex) return;
 
         var entry = new OrderEntry(Row, this) { Target = order.Target, Detail = order.Limbs == 0 ? null : order.Limbs };
         if (order.Together && order.Limbs == 0)
         {
             foreach (var id in order.Attackers.Distinct())
             {
+                if (!MpBridge.MayControlCharacter(world, seat, id)) continue;
                 if (!table.TryResolveNext(id, out int a) || !PlayerOrders.CanRun(world, a, entry).CanRun) continue;
                 PlayerOrders.Give(world, a, new OrderEntry(Row, this) { Target = order.Target }, order.Queued);
             }
@@ -374,6 +447,7 @@ public abstract class ExecutionSystem : ITickSystem, IOrderOwner, ITaskOwner, IT
         float bestDistance = float.MaxValue;
         foreach (var id in order.Attackers)
         {
+            if (!MpBridge.MayControlCharacter(world, seat, id)) continue;
             if (!table.TryResolveNext(id, out int a) || !PlayerOrders.CanRun(world, a, entry).CanRun) continue;
             float d = Vector3.DistanceSquared(table.Next[a].Position, at);
             if (d >= bestDistance) continue;

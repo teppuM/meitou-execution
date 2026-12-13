@@ -67,13 +67,16 @@ static class UiRows
     static IEnumerable<UiSquadAiOption> Options(UiSquadAiContext tab)
     {
         ExecutionMod.SyncGroup();
-        bool on = ExecutionSystem.Current?.Strangers == true;
-        return [new UiSquadAiOption(NeutralsCaption, NeutralsTip, on, () => Toggle(tab))];
+        int faction = MpBridge.ViewerFaction(tab.Snapshot);
+        bool on = ExecutionSystem.Current is { } sys
+            ? sys.StrangersFor(faction)
+            : ExecutionNetwork.SyncFromSnapshot(tab.Snapshot)?.StrangersFor(faction) == true;
+        return [new UiSquadAiOption(NeutralsCaption, NeutralsTip, on, () => Toggle(tab, on))];
     }
 
     /// <summary>
     /// Queues the option's change from its value now.
     /// </summary>
-    static void Toggle(UiSquadAiContext tab) =>
-        tab.Enqueue(new SetExecuteStrangers(!(ExecutionSystem.Current?.Strangers ?? false)) { Tick = tab.Tick });
+    static void Toggle(UiSquadAiContext tab, bool current) =>
+        tab.Enqueue(new SetExecuteStrangers(!current) { Tick = tab.Tick });
 }
