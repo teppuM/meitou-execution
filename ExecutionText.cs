@@ -5,7 +5,7 @@ using Meitou.Modding;
 namespace Execution;
 
 /// <summary>
-/// Per-language text lookup for Execution (Russian, French, Spanish). Compiled against MeitouClient 0.21.0 using
+/// Per-language text lookup for Execution (Russian, French, Spanish, Simplified Chinese). Compiled against MeitouClient 0.21.0 using
 /// <see cref="Loc.Language"/> directly, and bridges to <c>ModContext.AddTranslations</c> by reflection on 0.23.0+
 /// so <c>[Setting]</c> captions and job rows translate automatically without raising the minimum game version.
 /// </summary>
@@ -80,12 +80,35 @@ internal static class ExecutionText
         ["Can't reach them."] = "No puedo alcanzarlo.",
     };
 
+    static readonly Dictionary<string, string> Zh = new(StringComparer.Ordinal)
+    {
+        ["Violence..."] = "暴力...",
+        ["Execute"] = "处决",
+        ["Execute all"] = "全部处决",
+        ["Left Arm"] = "左臂",
+        ["Right Arm"] = "右臂",
+        ["Both Arms"] = "双臂",
+        ["Left Leg"] = "左腿",
+        ["Right Leg"] = "右腿",
+        ["Both Legs"] = "双腿",
+        ["All Limbs"] = "所有肢体",
+        ["Executing"] = "处决中",
+        ["Execute Neutrals"] = "处决中立者",
+        [UiRows.NeutralsTipText] =
+            "拥有“处决中”工作的角色不仅会处决倒地的敌人，也会处决倒地的中立者。他们的派系会变得敌对，目睹此事的守卫会视之为谋杀。",
+        ["Group executions"] = "集体处决",
+        [GroupHint] =
+            "“处决”命令会派出所有符合条件的选中队员。只有当范围内没有其他未被认领的目标时，“处决中”工作才会协助他人的处决。",
+        ["Can't reach them."] = "我够不着他们。",
+    };
+
     static Dictionary<string, string>? ActiveTable()
     {
         string code = Loc.Language.Code ?? "";
         if (code.StartsWith("ru", StringComparison.OrdinalIgnoreCase)) return Ru;
         if (code.StartsWith("fr", StringComparison.OrdinalIgnoreCase)) return Fr;
         if (code.StartsWith("es", StringComparison.OrdinalIgnoreCase)) return Es;
+        if (code.StartsWith("zh", StringComparison.OrdinalIgnoreCase)) return Zh;
         return null;
     }
 
@@ -107,6 +130,7 @@ internal static class ExecutionText
         method.Invoke(context, ["ru", Ru, null]);
         method.Invoke(context, ["fr", Fr, null]);
         method.Invoke(context, ["es", Es, null]);
+        method.Invoke(context, ["zh", Zh, null]);
         return true;
     }
 }
