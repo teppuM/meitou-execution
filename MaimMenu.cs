@@ -87,7 +87,7 @@ sealed class MaimMenu : IUiExtension
             // Kenshi_ContextMenu, as the game lays its right-click menu out (ContextMenuWindow.AddContextMenu): an eighth of the screen wide, the
             // title 47.3 % of a 0.0685-screen row pair, one option per row, beside the cursor and kept on screen.
             var view = frame.Viewport;
-            float w = MathF.Max(200, view.Width * 0.125f), full = MathF.Max(64, view.Height * 0.0685185f);
+            float w = MathF.Max(250, view.Width * 0.125f), full = MathF.Max(64, view.Height * 0.0685185f);
             float titleH = full * 0.472973f, optionH = full - titleH, h = titleH + optionH * Rows.Length + 6;
             float x = Math.Clamp(open.At.X + 12, 0, Math.Max(0, view.Width - w)), y = Math.Clamp(open.At.Y, 0, Math.Max(0, view.Height - h));
 
@@ -101,7 +101,7 @@ sealed class MaimMenu : IUiExtension
                 {
                     Placement = new(w * (1 - 2 * 0.0208333f), optionH * 0.897436f, w * 0.0208333f, titleH + i * optionH + optionH * 0.0512821f),
                     Style = available ? button : gone,
-                    Text = caption,
+                    Text = ExecutionText.Tr(caption),
                     Action = pick,
                     Argument = i.ToString(System.Globalization.CultureInfo.InvariantCulture),
                     Enabled = available,

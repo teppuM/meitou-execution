@@ -700,7 +700,7 @@ public abstract class ExecutionSystem : ITickSystem, IOrderOwner, ITaskOwner, IT
         if (walking && !moved) return;
         if (++job.Walks > MaxWalks)
         {
-            world.Bark(job.Attacker, "Can't reach them.");
+            world.Bark(job.Attacker, ExecutionText.Tr("Can't reach them."));
             _gaveUp.Add((job.Attacker, job.Victim, world.Tick + (long)(GiveUpSeconds / world.TickSeconds)));
             Finish(world, a);
             return;

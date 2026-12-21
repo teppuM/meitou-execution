@@ -51,9 +51,10 @@ public sealed partial class ExecutionMod : IMod
     public void Initialize(ModContext context)
     {
         Context = context;
+        bool hasCatalog = ExecutionText.Register(context);
         context.AddSettings(Settings).Changed += _ => SyncGroup();
         context.AddSystem("executions", SystemFactory(context), SystemAnchor.End);
-        context.AddJobType(ExecutionSystem.Row, ExecutionSystem.JobName);
+        context.AddJobType(ExecutionSystem.Row, hasCatalog ? ExecutionSystem.JobName : ExecutionText.Tr(ExecutionSystem.JobName));
         LoadSwings(context);
         context.AddCombatMove(Swing);
         context.AddUi(new MaimMenu());
@@ -90,18 +91,18 @@ public sealed partial class ExecutionMod : IMod
         var all = context.Data
             .OfType(FcsRecordType.CombatTechnique)
             .OrderBy(r => r.StringId, StringComparer.Ordinal)
-            .Select(CombatTechnique.From)
+            .Select(r => (BaseName: r.BaseName, Technique: CombatTechnique.From(r)))
             .ToArray();
         foreach (var (kind, name) in SwingByKind)
         {
             var want = WeaponCategories.TechniqueKind((int)kind);
             var list = new List<CombatTechnique>();
             var seen = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var t in all.Where(t => t.Name == name).OrderBy(t => t.Disabled))
+            foreach (var (_, t) in all.Where(x => x.BaseName == name || x.Technique.Name == name).OrderBy(x => x.Technique.Disabled))
                 if (seen.Add(t.StringId)) list.Add(t);
             if (list.Count == 0)
                 context.LogError($"no combat technique '{name}': {kind} executions use a fallback swing or the plain chop");
-            foreach (var t in all)
+            foreach (var (_, t) in all)
             {
                 if (t.Disabled || t.IsBlock || t.IsDodge || t.IsStumbleDodge || t.IsProne || t.Animal > 8 || t.Blows <= 0) continue;
                 if ((t.Kinds & want) == 0 || !seen.Add(t.StringId)) continue;

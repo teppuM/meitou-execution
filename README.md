@@ -16,6 +16,7 @@ It only works in MeitouClient. The original Kenshi ignores it.
 - Executing someone is murder. Guards of law-abiding factions who see it put a bounty on you and come to arrest you. Witnesses whose faction is at war with the victim's don't care, and killing bandits is no crime. Every swing also counts against you with the victim's faction, just like hitting a downed body in a fight.
 - Cutting off a limb is assault, with a smaller bounty. If the victim later bleeds to death, it becomes murder: at once if their faction already wants you for the assault, otherwise only if someone sees you.
 - Executing and maiming give no skill experience.
+- Menus, options, and lines translate into Russian, French, and Spanish when MeitouClient runs in those languages.
 
 ## Squad AI option
 
