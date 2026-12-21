@@ -24,6 +24,10 @@ In the squad overview's AI tab, beside Heal Allies and Rescue Allies:
 
 - **Execute Neutrals**: off (the default), the Executing job only takes hostiles: factions at war with you and anyone who fought your squad. On, it also takes downed neutrals, everyone except your own faction and its allies. Their factions will turn against you, and guards who see it will call it murder. The option is saved with each game. The orders from the Violence... menu are never limited.
 
+## Languages
+
+Works in English, Russian, French, Spanish and Simplified Chinese, following the language the game is set to.
+
 ## Install
 
 1. Download the zip from the Releases page and unzip it into Kenshi's `mods` folder, so that you have `Kenshi\mods\Execution\Execution.mod`, `Execution.dll`, `Execution.Chooser.dll` and `meitou.json`.
