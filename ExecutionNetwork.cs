@@ -135,6 +135,7 @@ static class ExecutionNetwork
         if (cmd.AsJob) flags |= 1;
         if (cmd.Together) flags |= 2;
         if (cmd.Queued) flags |= 4;
+        if (cmd.AllNearby) flags |= 8;
         w.Write(flags);
         w.Write(cmd.Limbs);
     }
@@ -153,6 +154,7 @@ static class ExecutionNetwork
             AsJob = (flags & 1) != 0,
             Together = (flags & 2) != 0,
             Queued = (flags & 4) != 0,
+            AllNearby = (flags & 8) != 0,
             Limbs = limbs,
         };
     }

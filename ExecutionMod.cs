@@ -51,9 +51,10 @@ public sealed partial class ExecutionMod : IMod
     public void Initialize(ModContext context)
     {
         Context = context;
+        bool hasCatalog = ExecutionText.Register(context);
         context.AddSettings(Settings).Changed += _ => SyncGroup();
         context.AddSystem("executions", SystemFactory(context), SystemAnchor.End);
-        context.AddJobType(ExecutionSystem.Row, ExecutionSystem.JobName);
+        context.AddJobType(ExecutionSystem.Row, hasCatalog ? ExecutionSystem.JobName : ExecutionText.Tr(ExecutionSystem.JobName));
         LoadSwings(context);
         context.AddCombatMove(Swing);
         context.AddUi(new MaimMenu());

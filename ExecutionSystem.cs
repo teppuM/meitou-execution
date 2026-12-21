@@ -35,6 +35,11 @@ public sealed record ExecuteOrder(IReadOnlyList<CharacterId> Attackers, Characte
     /// A maim order: the limbs to cut off instead of killing (bit k for limb slot k: 0 left arm, 1 right arm, 2 left leg, 3 right leg); 0 executes.
     /// </summary>
     public int Limbs { get; init; }
+
+    /// <summary>
+    /// Execute every eligible downed body lying in the immediate skirmish area around <see cref="Target"/> (in addition to <see cref="Target"/>).
+    /// </summary>
+    public bool AllNearby { get; init; }
 }
 
 /// <summary>
@@ -87,6 +92,16 @@ public abstract class ExecutionSystem : ITickSystem, IOrderOwner, ITaskOwner, IT
     /// How far from the character the Executing job looks for bodies.
     /// </summary>
     public const float JobRange = 750;
+
+    /// <summary>
+    /// How far around the clicked body an "Execute all" order sweeps for other downed enemies (half of <see cref="JobRange"/>: one fight area).
+    /// </summary>
+    public const float AreaRange = 375;
+
+    /// <summary>
+    /// Maximum downed bodies queued by a single "Execute all" order.
+    /// </summary>
+    public const int MaxAreaTargets = 64;
 
     /// <summary>
     /// How long the job leaves a body alone after failing to reach it (seconds).
@@ -422,13 +437,20 @@ public abstract class ExecutionSystem : ITickSystem, IOrderOwner, ITaskOwner, IT
     }
 
     /// <summary>
-    /// Gives an execution to the whole selection if requested, or gives the order to the nearest eligible attacker.
+    /// Gives an execution to the whole selection if requested, sweeps nearby downed bodies for "Execute all", or gives the order to the nearest
+    /// eligible attacker.
     /// </summary>
     void Begin(World world, ExecuteOrder order, MpBridge.SeatInfo seat)
     {
         var table = world.Characters;
         if (!table.TryResolveNext(order.Target, out int v) || table.Cold(v) is not { } vc || !Executable(vc)) return;
         if (vc.Faction == seat.FactionIndex) return;
+
+        if (order.AllNearby && order.Limbs == 0)
+        {
+            BeginAllNearby(world, order, seat, v, vc);
+            return;
+        }
 
         var entry = new OrderEntry(Row, this) { Target = order.Target, Detail = order.Limbs == 0 ? null : order.Limbs };
         if (order.Together && order.Limbs == 0)
@@ -454,6 +476,178 @@ public abstract class ExecutionSystem : ITickSystem, IOrderOwner, ITaskOwner, IT
             (best, bestDistance) = (a, d);
         }
         if (best >= 0) PlayerOrders.Give(world, best, entry, order.Queued);
+    }
+
+    /// <summary>
+    /// "Execute all": collects the clicked body plus eligible downed bodies within <see cref="AreaRange"/> of it (same squad or eligible under
+    /// <see cref="JobMayTake"/> for any selected attacker, never own faction or allies) and queues one-off execution orders without adding the
+    /// permanent Executing job. When Group executions is on, every attacker queues the whole pile; otherwise bodies are split evenly across
+    /// selected attackers along short paths.
+    /// </summary>
+    void BeginAllNearby(World world, ExecuteOrder order, MpBridge.SeatInfo seat, int primarySlot, CharacterCold primaryCold)
+    {
+        var table = world.Characters;
+        var attackers = new List<int>();
+        var primaryCheck = new OrderEntry(Row, this) { Target = order.Target };
+        foreach (var id in order.Attackers.Distinct())
+        {
+            if (!MpBridge.MayControlCharacter(world, seat, id)) continue;
+            if (!table.TryResolveNext(id, out int a) || !PlayerOrders.CanRun(world, a, primaryCheck).CanRun) continue;
+            attackers.Add(a);
+        }
+        if (attackers.Count == 0) return;
+
+        var center = table.Next[primarySlot].Position;
+        float rangeSq = AreaRange * AreaRange;
+        var others = new List<(CharacterId Id, Vector3 Pos, float DistSq)>();
+        var relations = _crimes?.Relations;
+        for (int t = 0; t < table.HighWater; t++)
+        {
+            if (t == primarySlot || !table.Next[t].Alive) continue;
+            var pos = table.Next[t].Position;
+            float distSq = Vector3.DistanceSquared(pos, center);
+            if (distSq > rangeSq) continue;
+            if (table.Cold(t) is not { } tc || !Executable(tc)) continue;
+            if (tc.Faction == seat.FactionIndex || (!MpBridge.Available && seat.FactionIndex == world.Player.Faction && tc.IsPlayer)) continue;
+            if (relations is not null && seat.FactionIndex >= 0 && relations.Contains(tc.Faction) && relations.IsAlly(seat.FactionIndex, tc.Faction))
+                continue;
+
+            bool sameSquad = primaryCold.SquadId >= 0 && tc.SquadId == primaryCold.SquadId;
+            bool takeable = sameSquad;
+            if (!takeable)
+            {
+                foreach (int a in attackers)
+                {
+                    if (JobMayTake(world, a, tc))
+                    {
+                        takeable = true;
+                        break;
+                    }
+                }
+            }
+            if (!takeable) continue;
+            others.Add((table.IdOf(t), pos, distSq));
+        }
+
+        others.Sort((x, y) =>
+        {
+            int c = x.DistSq.CompareTo(y.DistSq);
+            return c != 0 ? c : x.Id.Slot.CompareTo(y.Id.Slot);
+        });
+        if (others.Count > MaxAreaTargets - 1) others.RemoveRange(MaxAreaTargets - 1, others.Count - (MaxAreaTargets - 1));
+
+        var targets = new List<(CharacterId Id, Vector3 Pos)>(1 + others.Count) { (order.Target, center) };
+        foreach (var o in others) targets.Add((o.Id, o.Pos));
+
+        if (order.Together)
+        {
+            var chain = OrderNearestChain(targets);
+            foreach (int a in attackers)
+                QueueTargets(world, a, chain, order.Queued);
+            return;
+        }
+
+        if (attackers.Count == 1)
+        {
+            var chain = OrderNearestChain(targets);
+            QueueTargets(world, attackers[0], chain, order.Queued);
+            return;
+        }
+
+        // Multiple attackers without Group executions: assign the clicked body to the nearest attacker, then distribute remaining bodies
+        // greedily to whichever attacker has the fewest queued targets (breaking ties by shortest travel from their previous target).
+        var buckets = new List<CharacterId>[attackers.Count];
+        var tailPos = new Vector3[attackers.Count];
+        for (int i = 0; i < attackers.Count; i++)
+        {
+            buckets[i] = [];
+            tailPos[i] = table.Next[attackers[i]].Position;
+        }
+
+        int firstIdx = 0;
+        float firstDist = float.MaxValue;
+        for (int i = 0; i < attackers.Count; i++)
+        {
+            float d = Vector3.DistanceSquared(tailPos[i], center);
+            if (d < firstDist) (firstIdx, firstDist) = (i, d);
+        }
+        buckets[firstIdx].Add(order.Target);
+        tailPos[firstIdx] = center;
+
+        var remaining = new List<(CharacterId Id, Vector3 Pos)>(others.Count);
+        foreach (var o in others) remaining.Add((o.Id, o.Pos));
+
+        while (remaining.Count > 0)
+        {
+            int minLoad = int.MaxValue;
+            for (int i = 0; i < attackers.Count; i++)
+                if (buckets[i].Count < minLoad) minLoad = buckets[i].Count;
+
+            int bestAttacker = -1, bestTarget = -1;
+            float bestDist = float.MaxValue;
+            for (int i = 0; i < attackers.Count; i++)
+            {
+                if (buckets[i].Count != minLoad) continue;
+                for (int j = 0; j < remaining.Count; j++)
+                {
+                    float d = Vector3.DistanceSquared(tailPos[i], remaining[j].Pos);
+                    if (d < bestDist) (bestAttacker, bestTarget, bestDist) = (i, j, d);
+                }
+            }
+            if (bestAttacker < 0 || bestTarget < 0) break;
+            var picked = remaining[bestTarget];
+            remaining.RemoveAt(bestTarget);
+            buckets[bestAttacker].Add(picked.Id);
+            tailPos[bestAttacker] = picked.Pos;
+        }
+
+        for (int i = 0; i < attackers.Count; i++)
+            if (buckets[i].Count > 0) QueueTargets(world, attackers[i], buckets[i], order.Queued);
+    }
+
+    /// <summary>
+    /// Orders <paramref name="targets"/> keeping index 0 (the clicked body) first and greedily visiting the nearest remaining body next.
+    /// </summary>
+    static List<CharacterId> OrderNearestChain(List<(CharacterId Id, Vector3 Pos)> targets)
+    {
+        var result = new List<CharacterId>(targets.Count);
+        if (targets.Count == 0) return result;
+        var used = new bool[targets.Count];
+        result.Add(targets[0].Id);
+        used[0] = true;
+        var cur = targets[0].Pos;
+        for (int step = 1; step < targets.Count; step++)
+        {
+            int next = -1;
+            float best = float.MaxValue;
+            for (int j = 1; j < targets.Count; j++)
+            {
+                if (used[j]) continue;
+                float d = Vector3.DistanceSquared(cur, targets[j].Pos);
+                if (d < best) (next, best) = (j, d);
+            }
+            if (next < 0) break;
+            used[next] = true;
+            result.Add(targets[next].Id);
+            cur = targets[next].Pos;
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// Queues one-off execution orders for <paramref name="targets"/> on <paramref name="attacker"/>, preserving <paramref name="firstQueued"/> on
+    /// the first entry and appending the rest.
+    /// </summary>
+    void QueueTargets(World world, int attacker, IReadOnlyList<CharacterId> targets, bool firstQueued)
+    {
+        bool queued = firstQueued;
+        for (int i = 0; i < targets.Count; i++)
+        {
+            var entry = new OrderEntry(Row, this) { Target = targets[i] };
+            if (!PlayerOrders.CanRun(world, attacker, entry).CanRun) continue;
+            PlayerOrders.Give(world, attacker, entry, queued);
+            queued = true;
+        }
     }
 
     /// <summary>
@@ -700,7 +894,7 @@ public abstract class ExecutionSystem : ITickSystem, IOrderOwner, ITaskOwner, IT
         if (walking && !moved) return;
         if (++job.Walks > MaxWalks)
         {
-            world.Bark(job.Attacker, "Can't reach them.");
+            world.Bark(job.Attacker, ExecutionText.Tr("Can't reach them."));
             _gaveUp.Add((job.Attacker, job.Victim, world.Tick + (long)(GiveUpSeconds / world.TickSeconds)));
             Finish(world, a);
             return;

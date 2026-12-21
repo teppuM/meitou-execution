@@ -23,7 +23,7 @@ static class UiRows
     /// <summary>
     /// The AI tab option's tooltip.
     /// </summary>
-    const string NeutralsTip = "Characters with the Executing job will also finish off downed neutrals, not only hostiles. Their factions will turn "
+    internal const string NeutralsTipText = "Characters with the Executing job will also finish off downed neutrals, not only hostiles. Their factions will turn "
         + "against you, and guards who see it will call it murder.";
 
     /// <summary>
@@ -47,7 +47,7 @@ static class UiRows
 
         IReadOnlyList<CharacterId> selection = [.. menu.Selected];
         var at = menu.Cursor;
-        return [new UiMenuVerb(ViolenceCaption, () => Choose(menu, selection, target, at))];
+        return [new UiMenuVerb(ExecutionText.Tr(ViolenceCaption), () => Choose(menu, selection, target, at))];
     }
 
     /// <summary>
@@ -71,7 +71,7 @@ static class UiRows
         bool on = ExecutionSystem.Current is { } sys
             ? sys.StrangersFor(faction)
             : ExecutionNetwork.SyncFromSnapshot(tab.Snapshot)?.StrangersFor(faction) == true;
-        return [new UiSquadAiOption(NeutralsCaption, NeutralsTip, on, () => Toggle(tab, on))];
+        return [new UiSquadAiOption(ExecutionText.Tr(NeutralsCaption), ExecutionText.Tr(NeutralsTipText), on, () => Toggle(tab, on))];
     }
 
     /// <summary>
