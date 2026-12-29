@@ -1,3 +1,5 @@
+> **Moved:** Execution now lives in the shared [Kenshi Mods by Jame](https://github.com/teppuM/Kenshi-Mods-by-Jame/tree/main/execution) repository. Please report new issues on the [shared issue tracker](https://github.com/teppuM/Kenshi-Mods-by-Jame/issues) and find future releases on the [shared releases page](https://github.com/teppuM/Kenshi-Mods-by-Jame/releases).
+
 # Execution
 
 A code mod for [MeitouClient](https://meitou.kenshi.wiki) that lets your characters execute enemies who have been knocked unconscious, or cut off their arms and legs.
